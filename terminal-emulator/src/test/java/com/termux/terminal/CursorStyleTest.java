@@ -1,0 +1,149 @@
+package com.termux.terminal;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** Cursor style and blink behaviour of the terminal emulator. */
+public class CursorStyleTest extends TerminalTestCase {
+
+    static final class RecordingClient implements TerminalSessionClient {
+        Integer cursorStyle;
+        final List<Boolean> cursorStateChanges = new ArrayList<>();
+
+        @Override
+        public void onTextChanged(TerminalSession changedSession) {
+        }
+
+        @Override
+        public void onTitleChanged(TerminalSession changedSession) {
+        }
+
+        @Override
+        public void onSessionFinished(TerminalSession finishedSession) {
+        }
+
+        @Override
+        public void onCopyTextToClipboard(TerminalSession session, String text) {
+        }
+
+        @Override
+        public void onPasteTextFromClipboard(TerminalSession session) {
+        }
+
+        @Override
+        public void onBell(TerminalSession session) {
+        }
+
+        @Override
+        public void onColorsChanged(TerminalSession session) {
+        }
+
+        @Override
+        public void onTerminalCursorStateChange(boolean state) {
+            cursorStateChanges.add(state);
+        }
+
+        @Override
+        public void setTerminalShellPid(TerminalSession session, int pid) {
+        }
+
+        @Override
+        public Integer getTerminalCursorStyle() {
+            return cursorStyle;
+        }
+
+        @Override
+        public void logError(String tag, String message) {
+        }
+
+        @Override
+        public void logWarn(String tag, String message) {
+        }
+
+        @Override
+        public void logInfo(String tag, String message) {
+        }
+
+        @Override
+        public void logDebug(String tag, String message) {
+        }
+
+        @Override
+        public void logVerbose(String tag, String message) {
+        }
+
+        @Override
+        public void logStackTraceWithMessage(String tag, String message, Exception e) {
+        }
+
+        @Override
+        public void logStackTrace(String tag, Exception e) {
+        }
+
+        @Override
+        public boolean hasLogLevelDebug() {
+            return false;
+        }
+
+        @Override
+        public boolean hasLogLevelVerbose() {
+            return false;
+        }
+    }
+
+    private RecordingClient mClient;
+
+    private void withClientTerminalSized(int columns, int rows) {
+        mClient = new RecordingClient();
+        mTerminal = new TerminalEmulator(mOutput, columns, rows, INITIAL_CELL_WIDTH_PIXELS, INITIAL_CELL_HEIGHT_PIXELS, rows * 2, mClient);
+    }
+
+    /** DECSCUSR odd values blink, even values are steady and value 0 returns to the user default. */
+    public void testDecscusrBlinkAndDefaultStyle() {
+        mClient = new RecordingClient();
+        mClient.cursorStyle = TerminalEmulator.TERMINAL_CURSOR_STYLE_UNDERLINE;
+        mTerminal = new TerminalEmulator(mOutput, 3, 3, INITIAL_CELL_WIDTH_PIXELS, INITIAL_CELL_HEIGHT_PIXELS, 6, mClient);
+        assertEquals(TerminalEmulator.TERMINAL_CURSOR_STYLE_UNDERLINE, mTerminal.getCursorStyle());
+        assertFalse(mTerminal.isCursorBlinking());
+
+        enterString("\033[1 q");
+        assertEquals(TerminalEmulator.TERMINAL_CURSOR_STYLE_BLOCK, mTerminal.getCursorStyle());
+        assertTrue(mTerminal.isCursorBlinking());
+        enterString("\033[2 q");
+        assertEquals(TerminalEmulator.TERMINAL_CURSOR_STYLE_BLOCK, mTerminal.getCursorStyle());
+        assertFalse(mTerminal.isCursorBlinking());
+        enterString("\033[3 q");
+        assertEquals(TerminalEmulator.TERMINAL_CURSOR_STYLE_UNDERLINE, mTerminal.getCursorStyle());
+        assertTrue(mTerminal.isCursorBlinking());
+        enterString("\033[4 q");
+        assertEquals(TerminalEmulator.TERMINAL_CURSOR_STYLE_UNDERLINE, mTerminal.getCursorStyle());
+        assertFalse(mTerminal.isCursorBlinking());
+        enterString("\033[5 q");
+        assertEquals(TerminalEmulator.TERMINAL_CURSOR_STYLE_BAR, mTerminal.getCursorStyle());
+        assertTrue(mTerminal.isCursorBlinking());
+        enterString("\033[6 q");
+        assertEquals(TerminalEmulator.TERMINAL_CURSOR_STYLE_BAR, mTerminal.getCursorStyle());
+        assertFalse(mTerminal.isCursorBlinking());
+
+        // Zero goes back to the default style of the client and the user's blink setting.
+        enterString("\033[0 q");
+        assertEquals(TerminalEmulator.TERMINAL_CURSOR_STYLE_UNDERLINE, mTerminal.getCursorStyle());
+        assertFalse(mTerminal.isCursorBlinking());
+
+        mTerminal.setCursorBlinkingEnabled(true);
+        enterString("\033[2 q");
+        assertFalse("An application steady cursor wins over the user blink setting", mTerminal.isCursorBlinking());
+        enterString("\033[0 q");
+        assertTrue("The user blink setting applies again after DECSCUSR 0", mTerminal.isCursorBlinking());
+
+        mTerminal.setCursorBlinkingEnabled(false);
+        enterString("\033[1 q");
+        assertEquals(TerminalEmulator.TERMINAL_CURSOR_STYLE_BLOCK, mTerminal.getCursorStyle());
+        enterString("\033[3 q");
+        assertTrue("An application blinking cursor wins over the user blink setting", mTerminal.isCursorBlinking());
+        mTerminal.reset();
+        assertEquals(TerminalEmulator.TERMINAL_CURSOR_STYLE_UNDERLINE, mTerminal.getCursorStyle());
+        assertFalse(mTerminal.isCursorBlinking());
+    }
+
+}
