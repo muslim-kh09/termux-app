@@ -170,4 +170,28 @@ public class CursorStyleTest extends TerminalTestCase {
         assertEquals(TextStyle.COLOR_INDEX_FOREGROUND, mTerminal.mUnderlineColor);
     }
 
+    /** DECSET 7, 8 and 9 must not look like cursor visibility changes, and DECSET 12 sets the blink mode. */
+    public void testDecsetModesDoNotToggleCursorBlinker() {
+        withClientTerminalSized(3, 3);
+        assertTrue(mTerminal.isCursorEnabled());
+        assertFalse(mTerminal.isCursorBlinking());
+
+        enterString("\033[?7l\033[?8h\033[?9h");
+        assertEquals(0, mClient.cursorStateChanges.size());
+        assertTrue(mTerminal.isCursorEnabled());
+
+        enterString("\033[?12h");
+        assertTrue(mTerminal.isCursorBlinking());
+        assertEquals(0, mClient.cursorStateChanges.size());
+        enterString("\033[?12l");
+        assertFalse(mTerminal.isCursorBlinking());
+        assertEquals(0, mClient.cursorStateChanges.size());
+
+        // DECSET 25 still reports cursor visibility changes.
+        enterString("\033[?25l");
+        assertEquals(1, mClient.cursorStateChanges.size());
+        assertFalse(mClient.cursorStateChanges.get(0));
+        assertFalse(mTerminal.isCursorEnabled());
+    }
+
 }
