@@ -156,4 +156,18 @@ public class CursorStyleTest extends TerminalTestCase {
         assertLinesAre("abc", "   ", "   ");
     }
 
+    /** DECSC and DECRC include the SGR 58 underline color. */
+    public void testDecscRestoresUnderlineColor() {
+        withTerminalSized(3, 3).enterString("\033[58;5;123m\0337\033[59m");
+        assertEquals(TextStyle.COLOR_INDEX_FOREGROUND, mTerminal.mUnderlineColor);
+        enterString("\0338");
+        assertEquals(123, mTerminal.mUnderlineColor);
+
+        enterString("\033[58;2;1;2;3m\0337\033[0m\0338");
+        assertEquals(0xff010203, mTerminal.mUnderlineColor);
+
+        mTerminal.reset();
+        assertEquals(TextStyle.COLOR_INDEX_FOREGROUND, mTerminal.mUnderlineColor);
+    }
+
 }
