@@ -146,4 +146,14 @@ public class CursorStyleTest extends TerminalTestCase {
         assertFalse(mTerminal.isCursorBlinking());
     }
 
+    /** DECRC has to restore a pending wrap, so writing continues on the next row instead of overwriting the cell. */
+    public void testDecscRestoresPendingWrap() {
+        withTerminalSized(3, 3).enterString("abc\0337\033[2;1Hxy\0338d");
+        assertLinesAre("abc", "dy ", "   ");
+
+        // A cursor saved before the last column must not get a pending wrap.
+        withTerminalSized(3, 3).enterString("a\0337\033[3;1H\0338bc");
+        assertLinesAre("abc", "   ", "   ");
+    }
+
 }
