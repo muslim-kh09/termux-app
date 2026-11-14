@@ -194,4 +194,21 @@ public class CursorStyleTest extends TerminalTestCase {
         assertFalse(mTerminal.isCursorEnabled());
     }
 
+    /** DECRQSS reports the current DECSCUSR style and blink mode. */
+    public void testDecrqssReportsCursorStyle() {
+        withTerminalSized(3, 3);
+        assertEnteringStringGivesResponse("\033P$q q\033\\", "\033P1$r2 q\033\\");
+
+        enterString("\033[1 q");
+        assertEnteringStringGivesResponse("\033P$q q\033\\", "\033P1$r1 q\033\\");
+        enterString("\033[4 q");
+        assertEnteringStringGivesResponse("\033P$q q\033\\", "\033P1$r4 q\033\\");
+        enterString("\033[5 q");
+        assertEnteringStringGivesResponse("\033P$q q\033\\", "\033P1$r5 q\033\\");
+        enterString("\033[6 q");
+        assertEnteringStringGivesResponse("\033P$q q\033\\", "\033P1$r6 q\033\\");
+        enterString("\033[0 q");
+        assertEnteringStringGivesResponse("\033P$q q\033\\", "\033P1$r2 q\033\\");
+    }
+
 }
