@@ -211,4 +211,27 @@ public class CursorStyleTest extends TerminalTestCase {
         assertEnteringStringGivesResponse("\033P$q q\033\\", "\033P1$r2 q\033\\");
     }
 
+    /** A new session client updates the default style without discarding a style chosen by the application. */
+    public void testUpdateClientKeepsRequestedCursorStyle() {
+        withClientTerminalSized(3, 3);
+        mClient.cursorStyle = TerminalEmulator.TERMINAL_CURSOR_STYLE_UNDERLINE;
+        mTerminal.updateTerminalSessionClient(mClient);
+        assertEquals(TerminalEmulator.TERMINAL_CURSOR_STYLE_UNDERLINE, mTerminal.getCursorStyle());
+
+        enterString("\033[5 q");
+        RecordingClient newClient = new RecordingClient();
+        newClient.cursorStyle = TerminalEmulator.TERMINAL_CURSOR_STYLE_BLOCK;
+        mTerminal.updateTerminalSessionClient(newClient);
+        assertEquals(TerminalEmulator.TERMINAL_CURSOR_STYLE_BAR, mTerminal.getCursorStyle());
+        assertTrue(mTerminal.isCursorBlinking());
+
+        // After the application returns to the default, a later client change applies its style.
+        enterString("\033[0 q");
+        assertEquals(TerminalEmulator.TERMINAL_CURSOR_STYLE_BLOCK, mTerminal.getCursorStyle());
+        RecordingClient thirdClient = new RecordingClient();
+        thirdClient.cursorStyle = TerminalEmulator.TERMINAL_CURSOR_STYLE_UNDERLINE;
+        mTerminal.updateTerminalSessionClient(thirdClient);
+        assertEquals(TerminalEmulator.TERMINAL_CURSOR_STYLE_UNDERLINE, mTerminal.getCursorStyle());
+    }
+
 }
