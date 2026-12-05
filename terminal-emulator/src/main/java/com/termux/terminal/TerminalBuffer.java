@@ -82,6 +82,9 @@ public final class TerminalBuffer {
      * @param screenRows the height of just the screen, not including the transcript that holds lines that have scrolled off
      *                   the top of the screen.
      */
+    /** If the rows that are made now cluster graphemes, DECSET 2027. */
+    private boolean mGraphemeClusters;
+
     public TerminalBuffer(TerminalSessionClient client, int columns, int totalRows, int screenRows) {
         mClient = client;
 
@@ -96,6 +99,25 @@ public final class TerminalBuffer {
     }
 
 
+
+    /** Sets DECSET 2027 for the rows that are made from now on and for the rows that can follow it. */
+    public void setGraphemeClusters(boolean graphemeClusters) {
+        mGraphemeClusters = graphemeClusters;
+        for (TerminalRow row : mLines) {
+            if (row != null) row.adoptGraphemeClusters(graphemeClusters);
+        }
+    }
+
+    /** Tells if the row follows grapheme clusters, widths of its cells depend on it. */
+    public boolean rowGraphemeClusters(int row) {
+        return allocateFullLineIfNecessary(externalToInternalRow(row)).graphemeClusters();
+    }
+
+    private TerminalRow newRow(int columns, long style) {
+        final TerminalRow row = new TerminalRow(columns, style);
+        row.adoptGraphemeClusters(mGraphemeClusters);
+        return row;
+    }
 
     public TerminalSessionClient getClient() {
         return mClient;
@@ -300,7 +322,7 @@ public final class TerminalBuffer {
             TerminalRow[] oldLines = mLines;
             mLines = new TerminalRow[newTotalRows];
             for (int i = 0; i < newTotalRows; i++)
-                mLines[i] = new TerminalRow(newColumns, currentStyle);
+                mLines[i] = newRow(newColumns, currentStyle);
 
             final int oldActiveTranscriptRows = mActiveTranscriptRows;
             final int oldScreenFirstRow = mScreenFirstRow;
@@ -362,17 +384,28 @@ public final class TerminalBuffer {
                 }
 
                 int currentOldCol = 0;
+                // The columns of the last character that has a width, a combining character goes to its first column.
+                int lastBaseWidth = 1;
                 long styleAtCol = 0;
+                int underlineColorAtCol = 0;
                 for (int i = 0; i < lastNonSpaceIndex; i++) {
                     // Note that looping over java character, not cells.
+                    final int codePointIndex = i;
                     char c = oldLine.mText[i];
                     int codePoint = (Character.isHighSurrogate(c)) ? Character.toCodePoint(c, oldLine.mText[++i]) : c;
-                    int displayWidth = WcWidth.width(codePoint);
+                    int displayWidth = WcWidth.width(oldLine.mText, codePointIndex, oldLine.getSpaceUsed(), oldLine.graphemeClusters());
+                    // A character of an emoji sequence has a width of its own but none in the cell that it joins.
+                    final boolean joinsCell = displayWidth <= 0 && WcWidth.width(codePoint, oldLine.graphemeClusters()) > 0;
                     // Use the last style if this is a zero-width character:
-                    if (displayWidth > 0) styleAtCol = oldLine.getStyle(currentOldCol);
+                    if (displayWidth > 0) {
+                        styleAtCol = oldLine.getStyle(currentOldCol);
+                        underlineColorAtCol = oldLine.getUnderlineColor(styleAtCol);
+                    }
 
-                    // Line wrap as necessary:
-                    if (currentOutputExternalColumn + displayWidth > mColumns) {
+                    // Line wrap as necessary. A wide character that U+FE0E makes narrow is written wide first, so it
+                    // needs the room of a wide character.
+                    final int widthToFit = displayWidth > 0 ? Math.max(displayWidth, WcWidth.width(codePoint, oldLine.graphemeClusters())) : 0;
+                    if (currentOutputExternalColumn + widthToFit > mColumns) {
                         setLineWrap(currentOutputExternalRow);
                         if (currentOutputExternalRow == mScreenRows - 1) {
                             if (newCursorPlaced) newCursorRow--;
@@ -383,9 +416,10 @@ public final class TerminalBuffer {
                         currentOutputExternalColumn = 0;
                     }
 
-                    int offsetDueToCombiningChar = ((displayWidth <= 0 && currentOutputExternalColumn > 0) ? 1 : 0);
-                    int outputColumn = currentOutputExternalColumn - offsetDueToCombiningChar;
-                    setChar(outputColumn, currentOutputExternalRow, codePoint, styleAtCol);
+                    int offsetDueToCombiningChar = ((displayWidth <= 0 && currentOutputExternalColumn > 0) ? lastBaseWidth : 0);
+                    int outputColumn = Math.max(0, currentOutputExternalColumn - offsetDueToCombiningChar);
+                    if (joinsCell) appendToCell(outputColumn, currentOutputExternalRow, codePoint, styleAtCol, underlineColorAtCol);
+                    else setChar(outputColumn, currentOutputExternalRow, codePoint, styleAtCol, underlineColorAtCol);
 
                     if (displayWidth > 0) {
                         if (oldCursorRow == externalOldRow && oldCursorColumn == currentOldCol) {
@@ -393,6 +427,7 @@ public final class TerminalBuffer {
                             newCursorRow = currentOutputExternalRow;
                             newCursorPlaced = true;
                         }
+                        lastBaseWidth = displayWidth;
                         currentOldCol += displayWidth;
                         currentOutputExternalColumn += displayWidth;
                         if (justToCursor && newCursorPlaced) break;
@@ -464,7 +499,7 @@ public final class TerminalBuffer {
         // Blank the newly revealed line above the bottom margin:
         int blankRow = externalToInternalRow(bottomMargin - 1);
         if (mLines[blankRow] == null) {
-            mLines[blankRow] = new TerminalRow(mColumns, style);
+            mLines[blankRow] = newRow(mColumns, style);
         } else {
             // Remove bitmaps that are completely scrolled out.
             if(mLines[blankRow].mHasTerminalBitmap) {
@@ -518,7 +553,7 @@ public final class TerminalBuffer {
     }
 
     public TerminalRow allocateFullLineIfNecessary(int row) {
-        return (mLines[row] == null) ? (mLines[row] = new TerminalRow(mColumns, 0)) : mLines[row];
+        return (mLines[row] == null) ? (mLines[row] = newRow(mColumns, 0)) : mLines[row];
     }
 
     public void setChar(int column, int row, int codePoint, long style) {
@@ -526,6 +561,40 @@ public final class TerminalBuffer {
             throw new IllegalArgumentException("TerminalBuffer.setChar(): row=" + row + ", column=" + column + ", mScreenRows=" + mScreenRows + ", mColumns=" + mColumns);
         row = externalToInternalRow(row);
         allocateFullLineIfNecessary(row).setChar(column, codePoint, style);
+    }
+
+    /** Same as {@link #setChar(int, int, int, long)} with the underline color as ARGB, 0 for the foreground color. */
+    public void setChar(int column, int row, int codePoint, long style, int underlineColor) {
+        setChar(column, row, codePoint, style, underlineColor, false);
+    }
+
+    /** Same as {@link TerminalRow#appendToCell(int, int, long, int)}, the cell is at {@code column} of {@code row}. */
+    public void appendToCell(int column, int row, int codePoint, long style, int underlineColor) {
+        setChar(column, row, codePoint, style, underlineColor, true);
+    }
+
+    private void setChar(int column, int row, int codePoint, long style, int underlineColor, boolean joinsCell) {
+        if (row  < 0 || row >= mScreenRows || column < 0 || column >= mColumns)
+            throw new IllegalArgumentException("TerminalBuffer.setChar(): row=" + row + ", column=" + column + ", mScreenRows=" + mScreenRows + ", mColumns=" + mColumns);
+        row = externalToInternalRow(row);
+        final TerminalRow line = allocateFullLineIfNecessary(row);
+        if (joinsCell) line.appendToCell(column, codePoint, style, underlineColor);
+        else line.setChar(column, codePoint, style, underlineColor);
+    }
+
+    /** See {@link TerminalRow#cellJoins(int, int)}. */
+    public boolean cellJoins(int column, int row, int codePoint) {
+        return allocateFullLineIfNecessary(externalToInternalRow(row)).cellJoins(column, codePoint);
+    }
+
+    /** See {@link TerminalRow#cellWidth(int)}. */
+    public int cellWidth(int column, int row) {
+        return allocateFullLineIfNecessary(externalToInternalRow(row)).cellWidth(column);
+    }
+
+    /** See {@link TerminalRow#cellWidthWith(int, int)}. */
+    public int cellWidthWith(int column, int row, int codePoint) {
+        return allocateFullLineIfNecessary(externalToInternalRow(row)).cellWidthWith(column, codePoint);
     }
 
     public long getStyleAt(int externalRow, int column) {
@@ -552,7 +621,7 @@ public final class TerminalBuffer {
                 } else {
                     effect &= ~bits;
                 }
-                line.mStyle[x] = TextStyle.encode(foreColor, backColor, effect);
+                line.mStyle[x] = TextStyle.encode(foreColor, backColor, effect, TextStyle.decodeUnderlineSlot(currentStyle));
             }
             line.invalidateBidiLayout();
         }

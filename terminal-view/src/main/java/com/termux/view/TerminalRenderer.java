@@ -15,6 +15,8 @@ import com.termux.terminal.TerminalRow;
 import com.termux.terminal.TextStyle;
 import com.termux.terminal.WcWidth;
 
+import java.util.ArrayList;
+
 /**
  * Renders a {@link TerminalEmulator} into a {@link Canvas}.
  *
@@ -384,7 +386,7 @@ public final class TerminalRenderer {
     private void applyPaintStyleForMeasurement(long cellStyle) {
         int effect = TextStyle.decodeEffect(cellStyle);
         mTextPaint.setFakeBoldText((effect & (TextStyle.CHARACTER_ATTRIBUTE_BOLD | TextStyle.CHARACTER_ATTRIBUTE_BLINK)) != 0);
-        mTextPaint.setTextSkewX((effect & TextStyle.CHARACTER_ATTRIBUTE_ITALIC) != 0 ? -0.35f : 0.f);
+        mTextPaint.setTextSkewX((effect & TextStyle.CHARACTER_ATTRIBUTE_ITALIC) != 0 ? ITALIC_SKEW_X : 0.f);
         mTextPaint.setUnderlineText(false);
         mTextPaint.setStrikeThruText(false);
     }
@@ -695,6 +697,96 @@ public final class TerminalRenderer {
                 mTextSize, mTypeface, mFontWidth, altBuffer);
     }
 
+    /** The row that is drawn, it maps the underline slots of its cell styles to colors. Only set while {@link #render} runs. */
+    private TerminalRow mUnderlineRow;
+
+    /** The underline color of the cell that was configured last by configurePaintForCell, 0 for the text color. */
+    private int mCellUnderlineColor;
+
+    private final Paint mUnderlinePaint = new Paint();
+
+    /** The color of the underline for a style, or 0 if the underline is not colored. */
+    private int underlineColorOf(long style, int effect) {
+        if ((effect & TextStyle.CHARACTER_ATTRIBUTE_UNDERLINE) == 0 || mUnderlineRow == null) return 0;
+        return mUnderlineRow.getUnderlineColor(style);
+    }
+
+    /** Draws an underline of its own color, the underline of the text paint can only have the text color. */
+    private void drawColoredUnderline(Canvas canvas, float left, float right, float baseline, int color) {
+        if (color == 0) return;
+        float textSize = mTextPaint.getTextSize();
+        float top = baseline + textSize / 9f;
+        mUnderlinePaint.setColor(color);
+        canvas.drawRect(left, top, right, top + Math.max(1f, textSize / 18f), mUnderlinePaint);
+    }
+
+    /** The skew of the fake italic, the same value is used to measure and to draw. */
+    private static final float ITALIC_SKEW_X = -0.35f;
+
+    /**
+     * Tells if a text has a color emoji. It is a bitmap, so a skew would slant it and push it out of its cell.
+     */
+    private static boolean hasEmojiPresentation(char[] text, int start, int length) {
+        final int end = start + length;
+        for (int i = start; i < end; ) {
+            if (WcWidth.isEmojiPresentation(text, i, end)) return true;
+            i += Character.isHighSurrogate(text[i]) && i + 1 < end ? 2 : 1;
+        }
+        return false;
+    }
+
+    /** Sets the italic skew of the paint for a text, an emoji is never slanted. */
+    private void applyItalicSkew(long style, char[] text, int start, int length) {
+        final boolean italic = (TextStyle.decodeEffect(style) & TextStyle.CHARACTER_ATTRIBUTE_ITALIC) != 0;
+        mTextPaint.setTextSkewX(italic && !hasEmojiPresentation(text, start, length) ? ITALIC_SKEW_X : 0.f);
+    }
+
+    /** A run of cells with one style, it is kept until its row is complete so that all backgrounds are drawn first. */
+    private static final class QueuedRun {
+        int startColumn;
+        int columns;
+        int startChar;
+        int chars;
+        float measuredWidth;
+        int cursorColor;
+        long style;
+        boolean reverseVideo;
+    }
+
+    private final ArrayList<QueuedRun> mQueuedRuns = new ArrayList<>();
+    private int mQueuedRunCount;
+
+    private void queueRun(int startColumn, int columns, int startChar, int chars, float measuredWidth,
+                          int cursorColor, long style, boolean reverseVideo) {
+        if (mQueuedRunCount == mQueuedRuns.size()) mQueuedRuns.add(new QueuedRun());
+        final QueuedRun run = mQueuedRuns.get(mQueuedRunCount++);
+        run.startColumn = startColumn;
+        run.columns = columns;
+        run.startChar = startChar;
+        run.chars = chars;
+        run.measuredWidth = measuredWidth;
+        run.cursorColor = cursorColor;
+        run.style = style;
+        run.reverseVideo = reverseVideo;
+    }
+
+    /**
+     * Draws the queued runs of a row. The backgrounds and the cursor come first and the text after them, so that a
+     * glyph that is wider than its cell, as an italic one is, is never covered by the background of the next run.
+     */
+    private void flushQueuedRuns(Canvas canvas, char[] line, int[] palette, float y, int cursorShape) {
+        for (int pass = 0; pass < 2; pass++) {
+            final boolean backgroundPass = pass == 0;
+            for (int i = 0; i < mQueuedRunCount; i++) {
+                final QueuedRun run = mQueuedRuns.get(i);
+                drawTextRun(canvas, line, palette, y, run.startColumn, run.columns, run.startChar, run.chars,
+                        run.measuredWidth, run.cursorColor, cursorShape, run.style, run.reverseVideo, false,
+                        backgroundPass, !backgroundPass);
+            }
+        }
+        mQueuedRunCount = 0;
+    }
+
     /** Renders the terminal into {@code canvas}, starting at {@code topRow} with an optional selection range. */
     public final void render(TerminalEmulator mEmulator, Canvas canvas, int topRow,
                              int selectionY1, int selectionY2, int selectionX1, int selectionX2) {
@@ -748,6 +840,8 @@ public final class TerminalRenderer {
                 continue;
             }
 
+            mUnderlineRow = lineObject;
+
             if (!lineObject.mMayContainRtlOrBidi && paragraphDir != BidiLayout.DIR_RTL) {
                 renderPureLtrRow(lineObject, screen, canvas, palette, columns,
                         cursorX, selx1, selx2, cursorShape, reverseVideo, heightOffset);
@@ -773,6 +867,7 @@ public final class TerminalRenderer {
             paragraphDir = wrapped ? layout.resolvedBaseDirection : BidiLayout.DIR_DEFAULT;
             paragraphStartsWithPrompt = wrapped && layout.paragraphStartsWithPrompt;
         }
+        mUnderlineRow = null;
     }
 
     /** Zero-allocation fast path matching upstream Termux performance for pure LTR rows. */
@@ -781,6 +876,7 @@ public final class TerminalRenderer {
                                   int cursorShape, boolean reverseVideo, float heightOffset) {
         final char[] line = lineObject.mText;
         final int charsUsedInLine = lineObject.getSpaceUsed();
+        final boolean clusters = lineObject.graphemeClusters();
 
         long lastRunStyle = 0;
         boolean lastRunInsideCursor = false;
@@ -788,6 +884,7 @@ public final class TerminalRenderer {
         int lastRunStartColumn = -1;
         int lastRunStartCharIndex = 0;
         boolean lastRunFontWidthMismatch = false;
+        boolean lastRunEmoji = false;
         int currentCharIndex = 0;
         float measuredWidthForRun = 0.f;
 
@@ -797,10 +894,9 @@ public final class TerminalRenderer {
                 if (lastRunStartColumn >= 0 && column > lastRunStartColumn) {
                     int cursorColor = lastRunInsideCursor ? palette[TextStyle.COLOR_INDEX_CURSOR] : 0;
                     boolean invertCursor = lastRunInsideCursor && cursorShape == TerminalEmulator.TERMINAL_CURSOR_STYLE_BLOCK;
-                    drawTextRun(canvas, line, palette, heightOffset, lastRunStartColumn, column - lastRunStartColumn,
+                    queueRun(lastRunStartColumn, column - lastRunStartColumn,
                             lastRunStartCharIndex, currentCharIndex - lastRunStartCharIndex, measuredWidthForRun,
-                            cursorColor, cursorShape, lastRunStyle,
-                            reverseVideo || invertCursor || lastRunInsideSelection, false);
+                            cursorColor, lastRunStyle, reverseVideo || invertCursor || lastRunInsideSelection);
                     lastRunStartColumn = -1;
                     measuredWidthForRun = 0.f;
                 }
@@ -808,11 +904,9 @@ public final class TerminalRenderer {
                 drawSixelBitmap(bm, screen.getSixelRect(style), canvas, column, heightOffset);
                 int charIdx = currentCharIndex;
                 if (charIdx < charsUsedInLine) {
-                    char c = line[charIdx++];
-                    int cp = Character.isHighSurrogate(c) && charIdx < charsUsedInLine
-                            ? Character.toCodePoint(c, line[charIdx++]) : c;
-                    int w = Math.max(1, WcWidth.width(cp));
-                    while (charIdx < charsUsedInLine && WcWidth.width(line, charIdx) <= 0) {
+                    int w = Math.max(1, WcWidth.width(line, charIdx, charsUsedInLine, clusters));
+                    charIdx += Character.isHighSurrogate(line[charIdx]) && charIdx + 1 < charsUsedInLine ? 2 : 1;
+                    while (charIdx < charsUsedInLine && WcWidth.width(line, charIdx, charsUsedInLine, clusters) <= 0) {
                         charIdx += Character.isHighSurrogate(line[charIdx]) ? 2 : 1;
                     }
                     currentCharIndex = charIdx;
@@ -828,13 +922,20 @@ public final class TerminalRenderer {
             final int charsForCodePoint = highSurrogate ? 2 : 1;
             final int codePoint = highSurrogate && currentCharIndex + 1 < charsUsedInLine
                     ? Character.toCodePoint(charAtIndex, line[currentCharIndex + 1]) : charAtIndex;
-            final int codePointWcWidth = WcWidth.width(codePoint);
+            // Without grapheme clustering a flag is two cells, one for each regional indicator, but it is drawn as one
+            // glyph, because a font makes the flag only when both indicators are in the same text.
+            final int firstEnd = currentCharIndex + charsForCodePoint;
+            final boolean flagPair = !clusters && WcWidth.isRegionalIndicator(codePoint)
+                    && firstEnd + 1 < charsUsedInLine && Character.isHighSurrogate(line[firstEnd])
+                    && WcWidth.isRegionalIndicator(Character.toCodePoint(line[firstEnd], line[firstEnd + 1]));
+            final int flagPairChars = flagPair ? 2 : 0;
+            final int codePointWcWidth = WcWidth.width(line, currentCharIndex, charsUsedInLine, clusters) + (flagPair ? 1 : 0);
             final boolean insideCursor = (column == cursorX || (codePointWcWidth == 2 && column == cursorX - 1));
             final boolean insideSelection = column >= selx1 && column <= selx2;
 
-            int nextCharIndex = currentCharIndex + charsForCodePoint;
+            int nextCharIndex = currentCharIndex + charsForCodePoint + flagPairChars;
             int combiningChars = 0;
-            while (nextCharIndex < charsUsedInLine && WcWidth.width(line, nextCharIndex) <= 0) {
+            while (nextCharIndex < charsUsedInLine && WcWidth.width(line, nextCharIndex, charsUsedInLine, clusters) <= 0) {
                 int combLen = Character.isHighSurrogate(line[nextCharIndex]) ? 2 : 1;
                 nextCharIndex += combLen;
                 combiningChars += combLen;
@@ -842,24 +943,27 @@ public final class TerminalRenderer {
 
             final float measuredCodePointWidth = (codePoint < asciiMeasures.length && combiningChars == 0)
                     ? asciiMeasures[codePoint]
-                    : mTextPaint.measureText(line, currentCharIndex, charsForCodePoint + combiningChars);
+                    : mTextPaint.measureText(line, currentCharIndex, charsForCodePoint + flagPairChars + combiningChars);
             final boolean fontWidthMismatch = Math.abs(measuredCodePointWidth / mFontWidth - codePointWcWidth) > 0.01;
+            // An emoji is a run of its own in italic text, so that only the text around it is slanted.
+            final boolean emoji = (TextStyle.decodeEffect(style) & TextStyle.CHARACTER_ATTRIBUTE_ITALIC) != 0
+                    && WcWidth.isEmojiPresentation(line, currentCharIndex, charsUsedInLine);
 
             if (lastRunStartColumn < 0
                     || style != lastRunStyle
                     || insideCursor != lastRunInsideCursor
                     || insideSelection != lastRunInsideSelection
                     || fontWidthMismatch
-                    || lastRunFontWidthMismatch) {
+                    || lastRunFontWidthMismatch
+                    || emoji != lastRunEmoji) {
                 if (lastRunStartColumn >= 0) {
                     final int columnWidthSinceLastRun = column - lastRunStartColumn;
                     final int charsSinceLastRun = currentCharIndex - lastRunStartCharIndex;
                     int cursorColor = lastRunInsideCursor ? palette[TextStyle.COLOR_INDEX_CURSOR] : 0;
                     boolean invertCursor = lastRunInsideCursor && cursorShape == TerminalEmulator.TERMINAL_CURSOR_STYLE_BLOCK;
-                    drawTextRun(canvas, line, palette, heightOffset, lastRunStartColumn, columnWidthSinceLastRun,
+                    queueRun(lastRunStartColumn, columnWidthSinceLastRun,
                             lastRunStartCharIndex, charsSinceLastRun, measuredWidthForRun,
-                            cursorColor, cursorShape, lastRunStyle,
-                            reverseVideo || invertCursor || lastRunInsideSelection, false);
+                            cursorColor, lastRunStyle, reverseVideo || invertCursor || lastRunInsideSelection);
                 }
                 measuredWidthForRun = 0.0f;
                 lastRunStyle = style;
@@ -868,9 +972,10 @@ public final class TerminalRenderer {
                 lastRunStartColumn = column;
                 lastRunStartCharIndex = currentCharIndex;
                 lastRunFontWidthMismatch = fontWidthMismatch;
+                lastRunEmoji = emoji;
             }
             measuredWidthForRun += measuredCodePointWidth;
-            currentCharIndex += charsForCodePoint + combiningChars;
+            currentCharIndex += charsForCodePoint + flagPairChars + combiningChars;
             column += codePointWcWidth;
         }
 
@@ -879,11 +984,11 @@ public final class TerminalRenderer {
             final int charsSinceLastRun = currentCharIndex - lastRunStartCharIndex;
             int cursorColor = lastRunInsideCursor ? palette[TextStyle.COLOR_INDEX_CURSOR] : 0;
             boolean invertCursor = lastRunInsideCursor && cursorShape == TerminalEmulator.TERMINAL_CURSOR_STYLE_BLOCK;
-            drawTextRun(canvas, line, palette, heightOffset, lastRunStartColumn, columnWidthSinceLastRun,
+            queueRun(lastRunStartColumn, columnWidthSinceLastRun,
                     lastRunStartCharIndex, charsSinceLastRun, measuredWidthForRun,
-                    cursorColor, cursorShape, lastRunStyle,
-                    reverseVideo || invertCursor || lastRunInsideSelection, false);
+                    cursorColor, lastRunStyle, reverseVideo || invertCursor || lastRunInsideSelection);
         }
+        flushQueuedRuns(canvas, line, palette, heightOffset, cursorShape);
     }
 
     /** Renders a BiDi-reordered row using continuous Web/Facebook flow in main buffer or strict grid in TUIs. */
@@ -1164,6 +1269,7 @@ public final class TerminalRenderer {
         } else {
             canvas.drawText(mCellMeasureBuffer, 0, 1, gx, baseline, mTextPaint);
         }
+        drawColoredUnderline(canvas, gx, geo.visRight[vCol], baseline, mCellUnderlineColor);
     }
 
     private void drawContinuousLtrRun(Canvas canvas, BidiLayout.LogicalCell[] visualCells,
@@ -1196,6 +1302,8 @@ public final class TerminalRenderer {
         if (used == 0) return;
         if (!configurePaintForCell(repCell, palette, cursorShape, reverseVideo)) return;
 
+        applyItalicSkew(repCell.style, mRunCharBuffer, 0, used);
+
         float slotLeft = geo.visLeft[startCol];
         float slotRight = geo.visRight[endCol - 1];
         float slotW = slotRight - slotLeft;
@@ -1214,6 +1322,7 @@ public final class TerminalRenderer {
             canvas.drawText(mRunCharBuffer, 0, used, drawX, baseline, mTextPaint);
         }
         if (saved) canvas.restore();
+        drawColoredUnderline(canvas, slotLeft, slotRight, baseline, mCellUnderlineColor);
     }
 
     private void drawContinuousRtlSpan(Canvas canvas, BidiLayout.LogicalCell[] visualCells,
@@ -1506,7 +1615,7 @@ public final class TerminalRenderer {
         drawTextRun(canvas, mRunCharBuffer, palette, heightOffset,
                 startCol, runColumns, 0, used, measuredWidth,
                 cursorColor, cursorShape, style,
-                reverseVideo || invertCursor || insideSelection, false);
+                reverseVideo || invertCursor || insideSelection, false, true, true);
     }
 
     private boolean lastRunNeedsMeasure(BidiLayout.LogicalCell[] cells, int count) {
@@ -1611,7 +1720,7 @@ public final class TerminalRenderer {
 
             int firstEffect = TextStyle.decodeEffect(firstStyle);
             mTextPaint.setFakeBoldText((firstEffect & (TextStyle.CHARACTER_ATTRIBUTE_BOLD | TextStyle.CHARACTER_ATTRIBUTE_BLINK)) != 0);
-            mTextPaint.setTextSkewX((firstEffect & TextStyle.CHARACTER_ATTRIBUTE_ITALIC) != 0 ? -0.35f : 0.f);
+            mTextPaint.setTextSkewX((firstEffect & TextStyle.CHARACTER_ATTRIBUTE_ITALIC) != 0 ? ITALIC_SKEW_X : 0.f);
             final float measuredWidth = mTextPaint.measureText(mRunCharBuffer, 0, used);
 
             final float scaleX = computeRtlRunScaleX(measuredWidth, runColumns, mFontWidth);
@@ -1720,7 +1829,7 @@ public final class TerminalRenderer {
                 int bufLen = used - bufStart;
                 int segEffect = TextStyle.decodeEffect(visualCells[startCol + sStart].style);
                 mTextPaint.setFakeBoldText((segEffect & (TextStyle.CHARACTER_ATTRIBUTE_BOLD | TextStyle.CHARACTER_ATTRIBUTE_BLINK)) != 0);
-                mTextPaint.setTextSkewX((segEffect & TextStyle.CHARACTER_ATTRIBUTE_ITALIC) != 0 ? -0.35f : 0.f);
+                mTextPaint.setTextSkewX((segEffect & TextStyle.CHARACTER_ATTRIBUTE_ITALIC) != 0 ? ITALIC_SKEW_X : 0.f);
                 float segNatW = (bufLen > 0) ? mTextPaint.measureText(mRunCharBuffer, bufStart, bufLen) : 0f;
 
                 mSegKind[segCount] = SEG_RTL;
@@ -1803,6 +1912,8 @@ public final class TerminalRenderer {
                     int dispCp = dCell.isRtl ? getMirroredAsciiChar(dCell.codePoint) : dCell.codePoint;
                     mCellMeasureBuffer[0] = (char) dispCp;
                     canvas.drawText(mCellMeasureBuffer, 0, 1, mSegLeft[s], baseline, mTextPaint);
+                    drawColoredUnderline(canvas, mSegLeft[s], mSegLeft[s] + mTextPaint.measureText(mCellMeasureBuffer, 0, 1),
+                        baseline, mCellUnderlineColor);
                 }
             } else {
                 int segStartCol = startCol + sStart;
@@ -2020,9 +2131,10 @@ public final class TerminalRenderer {
             textColor = 0xFF000000 | (red << 16) | (green << 8) | blue;
         }
 
+        mCellUnderlineColor = underlineColorOf(style, effect);
         mTextPaint.setFakeBoldText(bold);
-        mTextPaint.setUnderlineText(underline);
-        mTextPaint.setTextSkewX(italic ? -0.35f : 0.f);
+        mTextPaint.setUnderlineText(underline && mCellUnderlineColor == 0);
+        mTextPaint.setTextSkewX(italic ? ITALIC_SKEW_X : 0.f);
         mTextPaint.setStrikeThruText(strikeThrough);
         mTextPaint.setColor(textColor);
         return true;
@@ -2033,6 +2145,8 @@ public final class TerminalRenderer {
                                 boolean needScale, float baseline, int cursorShape, boolean reverseVideo,
                                 boolean clip, float clipL, float clipT, float clipR, float clipB) {
         if (!configurePaintForCell(repCell, palette, cursorShape, reverseVideo)) return;
+
+        applyItalicSkew(repCell.style, text, offset, used);
 
         boolean needSave = clip || needScale;
         if (needSave) canvas.save();
@@ -2048,6 +2162,7 @@ public final class TerminalRenderer {
         } else {
             canvas.drawText(text, offset, used, x, baseline, mTextPaint);
         }
+        drawColoredUnderline(canvas, x, x + mTextPaint.measureText(text, offset, used), baseline, mCellUnderlineColor);
 
         if (needSave) canvas.restore();
     }
@@ -2071,7 +2186,8 @@ public final class TerminalRenderer {
                              int startColumn, int runWidthColumns,
                              int startCharIndex, int runWidthChars,
                              float mes, int cursor, int cursorStyle,
-                             long textStyle, boolean reverseVideo, boolean isRtl) {
+                             long textStyle, boolean reverseVideo, boolean isRtl,
+                             boolean drawBackground, boolean drawText) {
         int foreColor = TextStyle.decodeForeColor(textStyle);
         final int effect = TextStyle.decodeEffect(textStyle);
         int backColor = TextStyle.decodeBackColor(textStyle);
@@ -2080,6 +2196,7 @@ public final class TerminalRenderer {
         final boolean italic = (effect & TextStyle.CHARACTER_ATTRIBUTE_ITALIC) != 0;
         final boolean strikeThrough = (effect & TextStyle.CHARACTER_ATTRIBUTE_STRIKETHROUGH) != 0;
         final boolean dim = (effect & TextStyle.CHARACTER_ATTRIBUTE_DIM) != 0;
+        final int underlineColor = underlineColorOf(textStyle, effect);
 
         foreColor = resolveForeColor(foreColor, bold, palette);
         backColor = resolveBackColor(backColor, palette);
@@ -2104,12 +2221,12 @@ public final class TerminalRenderer {
             savedMatrix = true;
         }
 
-        if (backColor != palette[TextStyle.COLOR_INDEX_BACKGROUND]) {
+        if (drawBackground && backColor != palette[TextStyle.COLOR_INDEX_BACKGROUND]) {
             mTextPaint.setColor(backColor);
             canvas.drawRect(left, y - mFontLineSpacingAndAscent + mFontAscent, right, y, mTextPaint);
         }
 
-        if (cursor != 0) {
+        if (drawBackground && cursor != 0) {
             mTextPaint.setColor(cursor);
             float cursorHeight = mFontLineSpacingAndAscent - mFontAscent;
             if (cursorStyle == TerminalEmulator.TERMINAL_CURSOR_STYLE_UNDERLINE) cursorHeight /= 4.f;
@@ -2117,7 +2234,7 @@ public final class TerminalRenderer {
             canvas.drawRect(left, y - cursorHeight, right, y, mTextPaint);
         }
 
-        if ((effect & TextStyle.CHARACTER_ATTRIBUTE_INVISIBLE) == 0) {
+        if (drawText && (effect & TextStyle.CHARACTER_ATTRIBUTE_INVISIBLE) == 0) {
             if (dim) {
                 int red   = (0xFF & (foreColor >> 16)) * 2 / 3;
                 int green = (0xFF & (foreColor >>  8)) * 2 / 3;
@@ -2126,8 +2243,8 @@ public final class TerminalRenderer {
             }
 
             mTextPaint.setFakeBoldText(bold);
-            mTextPaint.setUnderlineText(underline);
-            mTextPaint.setTextSkewX(italic ? -0.35f : 0.f);
+            mTextPaint.setUnderlineText(underline && underlineColor == 0);
+            mTextPaint.setTextSkewX(italic && !hasEmojiPresentation(text, startCharIndex, runWidthChars) ? ITALIC_SKEW_X : 0.f);
             mTextPaint.setStrikeThruText(strikeThrough);
             mTextPaint.setColor(foreColor);
 
@@ -2138,6 +2255,7 @@ public final class TerminalRenderer {
             } else {
                 canvas.drawText(text, startCharIndex, runWidthChars, left, y - mFontLineSpacingAndAscent, mTextPaint);
             }
+            drawColoredUnderline(canvas, left, right, y - mFontLineSpacingAndAscent, underlineColor);
         }
 
         if (savedMatrix) canvas.restore();
