@@ -5,6 +5,7 @@ on:
     branches:
       - master
       - android-10
+      - 'github-releases/**'
   pull_request:
     branches:
       - master
